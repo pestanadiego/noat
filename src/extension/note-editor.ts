@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
+import { EditSyncGate } from '../core/edit-sync';
 import type { HostToWebviewMessage, WebviewToHostMessage } from '../core/editor-messages';
 import { WorkspaceFileSearch, resolveWorkspacePath } from './workspace-files';
 
@@ -54,8 +55,11 @@ export class NoteEditorProvider implements vscode.CustomTextEditorProvider {
     };
     webview.html = this.buildHtml(webview);
 
-    // Text we last applied on behalf of the webview — used to break echo loops.
-    let lastWebviewText: string | undefined;
+    // Tells echoes of the webview's own edits apart from external writes,
+    // even when several edits are in flight at once.
+    const gate = new EditSyncGate();
+    let applyChain: Promise<void> = Promise.resolve();
+    let queuedEdits = 0;
     let saveTimer: NodeJS.Timeout | undefined;
 
     const post = (message: HostToWebviewMessage): void => {
@@ -70,21 +74,42 @@ export class NoteEditorProvider implements vscode.CustomTextEditorProvider {
     };
 
     const applyWebviewEdit = async (text: string): Promise<void> => {
-      if (text === document.getText()) return;
-      lastWebviewText = text;
+      if (text === document.getText()) {
+        gate.settle(text);
+        return;
+      }
       const edit = new vscode.WorkspaceEdit();
       const fullRange = new vscode.Range(0, 0, document.lineCount, 0);
       edit.replace(document.uri, fullRange, text);
-      await vscode.workspace.applyEdit(edit);
+      const applied = await vscode.workspace.applyEdit(edit);
+      // A rejected apply emits no change event, so release its entry here.
+      if (!applied) gate.settle(text);
       scheduleAutoSave();
+    };
+
+    // Applies are serialized so each change event lands while its text is
+    // still pending in the gate. When the queue drains, a single coalesced
+    // update covers anything that slipped in mid-burst.
+    const queueWebviewEdit = (text: string): void => {
+      gate.enqueue(text);
+      queuedEdits += 1;
+      applyChain = applyChain
+        .then(() => applyWebviewEdit(text))
+        .catch(() => gate.settle(text))
+        .finally(() => {
+          queuedEdits -= 1;
+          if (queuedEdits === 0) {
+            const echo = gate.reconcile(document.getText());
+            if (echo !== null) post({ type: 'update', text: echo });
+          }
+        });
     };
 
     const changeSubscription = vscode.workspace.onDidChangeTextDocument((event) => {
       if (event.document.uri.toString() !== document.uri.toString()) return;
       if (event.contentChanges.length === 0) return;
       const text = document.getText();
-      // Skip the echo of an edit the webview itself just made.
-      if (text === lastWebviewText) return;
+      if (gate.classify(text) !== 'external') return;
       post({ type: 'update', text });
     });
 
@@ -96,7 +121,7 @@ export class NoteEditorProvider implements vscode.CustomTextEditorProvider {
           post({ type: 'init', text: document.getText() });
           break;
         case 'edit':
-          void applyWebviewEdit(message.text);
+          queueWebviewEdit(message.text);
           break;
         case 'searchFiles':
           void fileSearch.search(message.query).then((files) => {
